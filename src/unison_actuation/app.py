@@ -29,6 +29,11 @@ from unison_actuation.schemas import (
     RiskLevel,
     TelemetryChannel,
 )
+from unison_common.principal_middleware import (
+    PrincipalBindingMiddleware,
+    get_bound_principal,
+    get_current_principal_token,
+)
 
 logger = logging.getLogger("unison-actuation")
 logging.basicConfig(
@@ -44,8 +49,6 @@ CONTEXT_URL = os.getenv("CONTEXT_URL")
 CONTEXT_GRAPH_URL = os.getenv("CONTEXT_GRAPH_URL")
 RENDERER_URL = os.getenv("RENDERER_URL")
 LOGGING_ONLY = os.getenv("ACTUATION_LOGGING_ONLY", "false").lower() == "true"
-REQUIRE_AUTH = os.getenv("ACTUATION_REQUIRE_AUTH", "false").lower() == "true"
-SERVICE_TOKEN = os.getenv("ACTUATION_SERVICE_TOKEN")
 REQUIRED_SCOPES = {s.strip() for s in os.getenv("ACTUATION_REQUIRED_SCOPES", "").split(",") if s.strip()}
 VDI_AGENT_URL = os.getenv("VDI_AGENT_URL", "http://agent-vdi:8083")
 VDI_AGENT_TOKEN = os.getenv("VDI_AGENT_TOKEN")
@@ -76,6 +79,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(
+    PrincipalBindingMiddleware,
+    service_name="actuation",
+    public_paths={"/health", "/readyz", "/docs", "/openapi.json"},
+    allow_test_bypass=True,
+)
+
+
+def _forward_auth_headers() -> dict[str, str]:
+    token = get_current_principal_token()
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 async def evaluate_policy(envelope: ActionEnvelope) -> ActionDecision:
@@ -107,6 +121,7 @@ async def evaluate_policy(envelope: ActionEnvelope) -> ActionDecision:
                 "context": envelope.model_dump(),
                 "consent_reference": envelope.policy_context.consent_reference,
             },
+            headers=_forward_auth_headers(),
         )
         if response.status_code >= 400:
             return ActionDecision(
@@ -152,7 +167,7 @@ async def publish_telemetry(
         tasks = []
         for t in targets:
             path = "/telemetry/actuation" if t == CONTEXT_GRAPH_URL else "/telemetry"
-            tasks.append(client.post(f"{t}{path}", json=event))
+            tasks.append(client.post(f"{t}{path}", json=event, headers=_forward_auth_headers()))
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         except Exception:
@@ -167,7 +182,36 @@ async def ensure_confirmed(envelope: ActionEnvelope, decision: ActionDecision) -
     return
 
 
+async def ensure_consent(envelope: ActionEnvelope) -> None:
+    sensitive = envelope.risk_level != RiskLevel.low or bool(REQUIRED_SCOPES)
+    if not sensitive:
+        return
+    reference = envelope.policy_context.consent_reference
+    if not CONSENT_URL or not reference:
+        raise HTTPException(status_code=403, detail="Active consent is required for this action")
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.post(
+                f"{CONSENT_URL}/introspect",
+                json={"token": reference},
+                headers=_forward_auth_headers(),
+            )
+        data = response.json() if response.content else {}
+    except (httpx.RequestError, ValueError) as exc:
+        raise HTTPException(status_code=403, detail="Consent verification unavailable") from exc
+    scopes = set(data.get("scopes") or [])
+    requested = set(envelope.policy_context.scopes or [])
+    if (
+        not response.is_success
+        or data.get("active") is not True
+        or data.get("subject") != envelope.person_id
+        or (requested and not requested.issubset(scopes))
+    ):
+        raise HTTPException(status_code=403, detail="Consent is inactive or does not cover this action")
+
+
 async def get_decision(envelope: ActionEnvelope) -> ActionDecision:
+    await ensure_consent(envelope)
     decision = await evaluate_policy(envelope)
     if not decision.permitted:
         raise HTTPException(status_code=403, detail=decision.reason or "Policy rejected action")
@@ -175,13 +219,13 @@ async def get_decision(envelope: ActionEnvelope) -> ActionDecision:
     return decision
 
 
-async def verify_auth(request: Request) -> None:
-    if not REQUIRE_AUTH:
-        return
-    auth = request.headers.get("Authorization") or ""
-    token = auth.replace("Bearer ", "").strip()
-    if not SERVICE_TOKEN or token != SERVICE_TOKEN:
-        raise HTTPException(status_code=401, detail="Invalid or missing service token")
+async def verify_auth(request: Request):
+    try:
+        return get_bound_principal(request)
+    except RuntimeError:
+        if os.getenv("UNISON_PRINCIPAL_BINDING_TEST_BYPASS", "false").lower() == "true":
+            return None
+        raise HTTPException(status_code=401, detail="Trusted principal required")
 
 
 @app.exception_handler(DriverError)
@@ -259,6 +303,8 @@ class VdiBaseRequest(BaseModel):
     session_id: Optional[str] = None
     wait_for: Optional[str] = None
     headers: Optional[dict] = None
+    consent_reference: Optional[str] = None
+    scopes: List[str] = Field(default_factory=list)
     risk_level: RiskLevel = Field(default=RiskLevel.low)
     telemetry_channel: Optional[TelemetryChannel] = Field(
         default_factory=lambda: TelemetryChannel(topic="vdi", delivery="stream", include_parameters=False)
@@ -292,10 +338,35 @@ async def _policy_gate(action: str, risk: RiskLevel, person_id: str) -> None:
         resp = await client.post(
             f"{POLICY_URL}/evaluate",
             json={"action": action, "context": {"person_id": person_id, "risk_level": risk.value}},
+            headers=_forward_auth_headers(),
         )
         data = resp.json() if resp.content else {}
         if not resp.ok or not data.get("permitted", True):
             raise HTTPException(status_code=403, detail=data.get("reason", "policy_denied"))
+
+
+async def _vdi_consent_gate(task: VdiBaseRequest) -> None:
+    if task.risk_level == RiskLevel.low:
+        return
+    if not CONSENT_URL or not task.consent_reference:
+        raise HTTPException(status_code=403, detail="Active consent is required for this VDI task")
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.post(
+                f"{CONSENT_URL}/introspect",
+                json={"token": task.consent_reference},
+                headers=_forward_auth_headers(),
+            )
+        data = response.json() if response.content else {}
+    except (httpx.RequestError, ValueError) as exc:
+        raise HTTPException(status_code=403, detail="Consent verification unavailable") from exc
+    if (
+        not response.is_success
+        or data.get("active") is not True
+        or data.get("subject") != task.person_id
+        or (task.scopes and not set(task.scopes).issubset(set(data.get("scopes") or [])))
+    ):
+        raise HTTPException(status_code=403, detail="Consent is inactive or does not cover this VDI task")
 
 
 async def publish_vdi_telemetry(
@@ -337,7 +408,7 @@ async def publish_vdi_telemetry(
         tasks = []
         for t in targets:
             path = "/telemetry/actuation" if t == CONTEXT_GRAPH_URL else "/telemetry"
-            tasks.append(client.post(f"{t}{path}", json=event))
+            tasks.append(client.post(f"{t}{path}", json=event, headers=_forward_auth_headers()))
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         except Exception:
@@ -391,6 +462,7 @@ async def _call_vdi(path: str, payload: dict) -> dict:
 
 @app.post("/vdi/tasks/browse")
 async def vdi_browse(task: VdiBrowseRequest, _: None = Depends(verify_auth)) -> dict:
+    await _vdi_consent_gate(task)
     await _policy_gate("vdi.browse", task.risk_level, task.person_id)
     action_id = task.action_id or f"vdi_{uuid.uuid4().hex}"
     await publish_vdi_telemetry(
@@ -451,6 +523,7 @@ async def vdi_browse(task: VdiBrowseRequest, _: None = Depends(verify_auth)) -> 
 
 @app.post("/vdi/tasks/form-submit")
 async def vdi_form_submit(task: VdiFormSubmitRequest, _: None = Depends(verify_auth)) -> dict:
+    await _vdi_consent_gate(task)
     await _policy_gate("vdi.form_submit", task.risk_level, task.person_id)
     action_id = task.action_id or f"vdi_{uuid.uuid4().hex}"
     await publish_vdi_telemetry(
@@ -511,6 +584,7 @@ async def vdi_form_submit(task: VdiFormSubmitRequest, _: None = Depends(verify_a
 
 @app.post("/vdi/tasks/download")
 async def vdi_download(task: VdiDownloadRequest, _: None = Depends(verify_auth)) -> dict:
+    await _vdi_consent_gate(task)
     await _policy_gate("vdi.download", task.risk_level, task.person_id)
     action_id = task.action_id or f"vdi_{uuid.uuid4().hex}"
     await publish_vdi_telemetry(
